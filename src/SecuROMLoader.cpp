@@ -42,6 +42,16 @@ LoadLibraryA_typedef LoadLibraryA_Orig;
 KiUserExceptionDispatcher_typedef KiUserExceptionDispatcher_Orig;
 NtContinue_typedef NtContinue_Orig;
 OpenFileMappingW_typedef OpenFileMappingW_Orig;
+CreateServiceA_typedef CreateServiceA_Orig;
+StartServiceA_typedef StartServiceA_Orig;
+OpenServiceA_typedef OpenServiceA_Orig;
+QueryServiceStatus_typedef QueryServiceStatus_Orig;
+QueryServiceStatusEx_typedef QueryServiceStatusEx_Orig;
+ControlService_typedef ControlService_Orig;
+CloseServiceHandle_typedef CloseServiceHandle_Orig;
+DeleteService_typedef DeleteService_Orig;
+ChangeServiceConfigA_typedef ChangeServiceConfigA_Orig;
+SetServiceObjectSecurity_typedef SetServiceObjectSecurity_Orig;
 
 HMODULE hOurModule;
 Config config;
@@ -408,6 +418,150 @@ NTSTATUS WINAPI NtContinue_Hook(PCONTEXT Context, BOOLEAN RaiseAlert)
 	return NtContinue_Orig(Context, RaiseAlert);
 }
 
+// Fake a successfully installed/started SecDrv kernel service.
+// On modern Windows secdrv.sys is blocklisted (StartService fails
+// with 1275 ERROR_DRIVER_BLOCKED) and some games exit immediately
+// when the driver install/start fails, before any disc check that
+// the other hooks could patch. Reporting success lets the game
+// proceed to those checks (and to opening \\.\SecDrv, which will
+// fail like it does when no driver is present).
+#define FAKE_SEC_HANDLE ((SC_HANDLE)(uintptr_t)0x5EC00001)
+
+static bool IsSecDrvServiceName(LPCSTR lpServiceName)
+{
+	return lpServiceName && _stricmp(lpServiceName, "SecDrv") == 0;
+}
+
+static void FillFakeServiceStatus(LPSERVICE_STATUS lpServiceStatus)
+{
+	if (!lpServiceStatus)
+		return;
+	lpServiceStatus->dwServiceType = SERVICE_KERNEL_DRIVER;
+	lpServiceStatus->dwCurrentState = SERVICE_RUNNING;
+	lpServiceStatus->dwControlsAccepted = 0;
+	lpServiceStatus->dwWin32ExitCode = NO_ERROR;
+	lpServiceStatus->dwServiceSpecificExitCode = 0;
+	lpServiceStatus->dwCheckPoint = 0;
+	lpServiceStatus->dwWaitHint = 0;
+}
+
+SC_HANDLE WINAPI CreateServiceA_Hook(SC_HANDLE hSCManager, LPCSTR lpServiceName, LPCSTR lpDisplayName, DWORD dwDesiredAccess, DWORD dwServiceType, DWORD dwStartType, DWORD dwErrorControl, LPCSTR lpBinaryPathName, LPCSTR lpLoadOrderGroup, LPDWORD lpdwTagId, LPCSTR lpDependencies, LPCSTR lpServiceStartName, LPCSTR lpPassword)
+{
+	if (IsSecDrvServiceName(lpServiceName))
+	{
+		logc(FOREGROUND_GREEN, "CreateServiceA_Hook: faking success for SecDrv service\n");
+		SetLastError(ERROR_SUCCESS);
+		return FAKE_SEC_HANDLE;
+	}
+	return CreateServiceA_Orig(hSCManager, lpServiceName, lpDisplayName, dwDesiredAccess, dwServiceType, dwStartType, dwErrorControl, lpBinaryPathName, lpLoadOrderGroup, lpdwTagId, lpDependencies, lpServiceStartName, lpPassword);
+}
+
+SC_HANDLE WINAPI OpenServiceA_Hook(SC_HANDLE hSCManager, LPCSTR lpServiceName, DWORD dwDesiredAccess)
+{
+	if (IsSecDrvServiceName(lpServiceName))
+	{
+		logc(FOREGROUND_GREEN, "OpenServiceA_Hook: faking success for SecDrv service\n");
+		SetLastError(ERROR_SUCCESS);
+		return FAKE_SEC_HANDLE;
+	}
+	return OpenServiceA_Orig(hSCManager, lpServiceName, dwDesiredAccess);
+}
+
+BOOL WINAPI StartServiceA_Hook(SC_HANDLE hService, DWORD dwNumServiceArgs, LPCSTR* lpServiceArgVectors)
+{
+	if (hService == FAKE_SEC_HANDLE)
+	{
+		logc(FOREGROUND_GREEN, "StartServiceA_Hook: faking success for SecDrv service\n");
+		SetLastError(ERROR_SUCCESS);
+		return TRUE;
+	}
+	return StartServiceA_Orig(hService, dwNumServiceArgs, lpServiceArgVectors);
+}
+
+BOOL WINAPI QueryServiceStatus_Hook(SC_HANDLE hService, LPSERVICE_STATUS lpServiceStatus)
+{
+	if (hService == FAKE_SEC_HANDLE)
+	{
+		FillFakeServiceStatus(lpServiceStatus);
+		SetLastError(ERROR_SUCCESS);
+		return TRUE;
+	}
+	return QueryServiceStatus_Orig(hService, lpServiceStatus);
+}
+
+BOOL WINAPI QueryServiceStatusEx_Hook(SC_HANDLE hService, SC_STATUS_TYPE InfoLevel, LPBYTE lpBuffer, DWORD cbBufSize, LPDWORD pcbBytesNeeded)
+{
+	if (hService == FAKE_SEC_HANDLE)
+	{
+		if (InfoLevel == SC_STATUS_PROCESS_INFO)
+		{
+			if (pcbBytesNeeded)
+				*pcbBytesNeeded = sizeof(SERVICE_STATUS_PROCESS);
+			if (lpBuffer && cbBufSize >= sizeof(SERVICE_STATUS_PROCESS))
+			{
+				SERVICE_STATUS_PROCESS* pStatus = (SERVICE_STATUS_PROCESS*)lpBuffer;
+				FillFakeServiceStatus((LPSERVICE_STATUS)pStatus);
+				pStatus->dwProcessId = 0;
+				pStatus->dwServiceFlags = 0;
+			}
+		}
+		SetLastError(ERROR_SUCCESS);
+		return TRUE;
+	}
+	return QueryServiceStatusEx_Orig(hService, InfoLevel, lpBuffer, cbBufSize, pcbBytesNeeded);
+}
+
+BOOL WINAPI ControlService_Hook(SC_HANDLE hService, DWORD dwControl, LPSERVICE_STATUS lpServiceStatus)
+{
+	if (hService == FAKE_SEC_HANDLE)
+	{
+		FillFakeServiceStatus(lpServiceStatus);
+		SetLastError(ERROR_SUCCESS);
+		return TRUE;
+	}
+	return ControlService_Orig(hService, dwControl, lpServiceStatus);
+}
+
+BOOL WINAPI CloseServiceHandle_Hook(SC_HANDLE hSCObject)
+{
+	if (hSCObject == FAKE_SEC_HANDLE)
+	{
+		SetLastError(ERROR_SUCCESS);
+		return TRUE;
+	}
+	return CloseServiceHandle_Orig(hSCObject);
+}
+
+BOOL WINAPI DeleteService_Hook(SC_HANDLE hService)
+{
+	if (hService == FAKE_SEC_HANDLE)
+	{
+		SetLastError(ERROR_SUCCESS);
+		return TRUE;
+	}
+	return DeleteService_Orig(hService);
+}
+
+BOOL WINAPI ChangeServiceConfigA_Hook(SC_HANDLE hService, DWORD dwServiceType, DWORD dwStartType, DWORD dwErrorControl, LPCSTR lpBinaryPathName, LPCSTR lpLoadOrderGroup, LPDWORD lpdwTagId, LPCSTR lpDependencies, LPCSTR lpServiceStartName, LPCSTR lpPassword, LPCSTR lpDisplayName)
+{
+	if (hService == FAKE_SEC_HANDLE)
+	{
+		SetLastError(ERROR_SUCCESS);
+		return TRUE;
+	}
+	return ChangeServiceConfigA_Orig(hService, dwServiceType, dwStartType, dwErrorControl, lpBinaryPathName, lpLoadOrderGroup, lpdwTagId, lpDependencies, lpServiceStartName, lpPassword, lpDisplayName);
+}
+
+BOOL WINAPI SetServiceObjectSecurity_Hook(SC_HANDLE hService, SECURITY_INFORMATION dwSecurityInformation, PSECURITY_DESCRIPTOR lpSecurityDescriptor)
+{
+	if (hService == FAKE_SEC_HANDLE)
+	{
+		SetLastError(ERROR_SUCCESS);
+		return TRUE;
+	}
+	return SetServiceObjectSecurity_Orig(hService, dwSecurityInformation, lpSecurityDescriptor);
+}
+
 void SecuROMLoader(HMODULE hModule)
 {
 	hOurModule = hModule;
@@ -608,6 +762,29 @@ void SecuROMLoader(HMODULE hModule)
 		log("Unable to hook LoadLibraryA\n");
 		return;
 	}
+
+	// Fake successful SecDrv service install/start (non-fatal if
+	// these hooks cannot be installed).
+	if (MH_CreateHookApi(L"advapi32", "CreateServiceA", &CreateServiceA_Hook, reinterpret_cast<LPVOID*>(&CreateServiceA_Orig)) != MH_OK)
+		log("Unable to hook CreateServiceA (non-fatal)\n");
+	if (MH_CreateHookApi(L"advapi32", "OpenServiceA", &OpenServiceA_Hook, reinterpret_cast<LPVOID*>(&OpenServiceA_Orig)) != MH_OK)
+		log("Unable to hook OpenServiceA (non-fatal)\n");
+	if (MH_CreateHookApi(L"advapi32", "StartServiceA", &StartServiceA_Hook, reinterpret_cast<LPVOID*>(&StartServiceA_Orig)) != MH_OK)
+		log("Unable to hook StartServiceA (non-fatal)\n");
+	if (MH_CreateHookApi(L"advapi32", "QueryServiceStatus", &QueryServiceStatus_Hook, reinterpret_cast<LPVOID*>(&QueryServiceStatus_Orig)) != MH_OK)
+		log("Unable to hook QueryServiceStatus (non-fatal)\n");
+	if (MH_CreateHookApi(L"advapi32", "QueryServiceStatusEx", &QueryServiceStatusEx_Hook, reinterpret_cast<LPVOID*>(&QueryServiceStatusEx_Orig)) != MH_OK)
+		log("Unable to hook QueryServiceStatusEx (non-fatal)\n");
+	if (MH_CreateHookApi(L"advapi32", "ControlService", &ControlService_Hook, reinterpret_cast<LPVOID*>(&ControlService_Orig)) != MH_OK)
+		log("Unable to hook ControlService (non-fatal)\n");
+	if (MH_CreateHookApi(L"advapi32", "CloseServiceHandle", &CloseServiceHandle_Hook, reinterpret_cast<LPVOID*>(&CloseServiceHandle_Orig)) != MH_OK)
+		log("Unable to hook CloseServiceHandle (non-fatal)\n");
+	if (MH_CreateHookApi(L"advapi32", "DeleteService", &DeleteService_Hook, reinterpret_cast<LPVOID*>(&DeleteService_Orig)) != MH_OK)
+		log("Unable to hook DeleteService (non-fatal)\n");
+	if (MH_CreateHookApi(L"advapi32", "ChangeServiceConfigA", &ChangeServiceConfigA_Hook, reinterpret_cast<LPVOID*>(&ChangeServiceConfigA_Orig)) != MH_OK)
+		log("Unable to hook ChangeServiceConfigA (non-fatal)\n");
+	if (MH_CreateHookApi(L"advapi32", "SetServiceObjectSecurity", &SetServiceObjectSecurity_Hook, reinterpret_cast<LPVOID*>(&SetServiceObjectSecurity_Orig)) != MH_OK)
+		log("Unable to hook SetServiceObjectSecurity (non-fatal)\n");
 	
 	// If using the virusek method, then no need to hook these and try and bypass the cd checks
 	if (!config.GetBool("UseVirusekMethod"))
