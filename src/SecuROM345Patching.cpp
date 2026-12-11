@@ -208,8 +208,14 @@ bool SecuROM345Patching()
 	int VersionMajor = 0, VersionMinor = 0, VersionRevision = 0;
 	if (!GetSecuROMVersion(&VersionMajor, &VersionMinor, &VersionRevision))
 	{
-		logc(FOREGROUND_RED, "Failed to determine SecuROM version. Cannot proceed with patching.\n");
-		SecuROM3PatchingDone = true;
+		// The version string lives in a SecuROM-scrambled section that
+		// may not be decrypted yet when the first READ(10) arrives
+		// (observed under Wine). Don't mark patching as done: allow
+		// the next intercepted READ to retry version detection once
+		// the stub has unpacked. Also clear SuccessfulPatching so
+		// callers don't fall back on its initialised value.
+		logc(FOREGROUND_RED, "Failed to determine SecuROM version (yet). Cannot proceed with patching.\n");
+		SuccessfulPatching = false;
 		return false;
 	}
 
