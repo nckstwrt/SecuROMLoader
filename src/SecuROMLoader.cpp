@@ -569,8 +569,13 @@ void SecuROMLoader(HMODULE hModule)
 
 	if (config.GetBool("logging"))
 	{
-		CreateConsole();
-		HideConsoleCursor();
+		// Log to file invisibly by default; only pop up a console
+		// window when explicitly requested (ShowConsole=true).
+		if (config.GetBool("ShowConsole"))
+		{
+			CreateConsole();
+			HideConsoleCursor();
+		}
 		NString logFile = config.GetValue("logFile");
 		SetLogging(true, logFile.IsEmpty() ? NULL : (LPCSTR)logFile.Replace("ProcessID", NString::Format("%d", GetCurrentProcessId())));
 		logCreateFile = config.GetBool("logCreateFile");
