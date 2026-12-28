@@ -605,11 +605,10 @@ char GetKey(bool bForce)
 	char ret = 0;
 	if (loggingEnabled && (bFirstGetch || bForce))
 	{
-		while (_kbhit()) 
-			_getch(); // discard
-		
-		logc(FOREGROUND_RED, "Press any key...\n");
-		ret = _getch();
+		// Don't block on a keypress: the loader is injected into GUI
+		// processes which may have no console at all (e.g. launched
+		// over SSH or under Wine), where _getch() hangs forever.
+		logc(FOREGROUND_RED, "Continuing...\n");
 		bFirstGetch = FALSE;
 	}
 	return ret;

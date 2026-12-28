@@ -56,6 +56,84 @@ NTSTATUS NTAPI NtDeviceIoControlFile_Hook(HANDLE FileHandle, HANDLE Event, PIO_A
 			IoStatusBlock->Information = xferLen;
 			return STATUS_SUCCESS;
 		}
+
+		// READ(10) via non-direct pass-through: mirror the
+		// IOCTL_SCSI_PASS_THROUGH_DIRECT handling below. Games whose
+		// checks go through the SecDrv kernel driver issue non-direct
+		// requests (buffer contains header + CDB + data), so without
+		// this the SecuROM 3/4/5 patching trigger in the DIRECT
+		// branch never runs for them.
+		if (!CaptureCDIO && spt->CdbLength >= 10 && spt->Cdb[0] == 0x28) // READ(10)
+		{
+			DWORD lba = (spt->Cdb[2] << 24) | (spt->Cdb[3] << 16) | (spt->Cdb[4] << 8) | spt->Cdb[5];
+			DWORD xferLen = spt->DataTransferLength;
+			BYTE* dataBuf = (BYTE*)spt + spt->DataBufferOffset;
+
+			if (dataBuf && (ULONG_PTR)dataBuf + xferLen <= (ULONG_PTR)spt + InputBufferLength)
+			{
+				logc(FOREGROUND_RED, "[Intercept] READ(10) LBA=%u (non-direct), returning blank %u bytes\n", lba, xferLen);
+
+				bool IsSecuROM345 = false;
+
+				if (!Securom7Confirmed)		// Don't bother keep doing this if we know we are handling SecuROM 7+
+					IsSecuROM345 = SecuROM345Patching();
+
+				if (xferLen > 0)
+					memset(dataBuf, 0, xferLen);  // return zeros
+
+				if (lba == 16 && xferLen >= 0x800) // Primary Volume Descriptor (PVD)
+				{
+					logc(FOREGROUND_RED, "[Intercept] READ(10) LBA16 (non-direct) - injecting custom PVD\n");
+					BYTE *pBuf = dataBuf;
+					memcpy(&pBuf[1], hexstring("424541303101"), 6);
+					memcpy(&pBuf[0x50], hexstring("F07E140000147EF0"), 8);
+					memcpy(&pBuf[0x7BC], hexstring("21EC9511"), 4);
+					if (IsSecuROM345)
+					{
+						logc(FOREGROUND_GREEN, "Patching for PVD for SecuROM 3/4/5 0000 \n");
+						memcpy(&pBuf[0x7C0], hexstring("0000"), 2);
+					}
+					else
+					{
+						logc(FOREGROUND_GREEN, "Patching for PVD for SecuROM 7+ %s \n", flip7C0 ? "0908" : "0000");
+						memcpy(&pBuf[0x7C0], hexstring(flip7C0 ? "0908" : "0000"), 2);
+						flip7C0 = !flip7C0;
+					}
+					memcpy(&pBuf[0x7C8], hexstring("168A2855"), 4);
+					memcpy(&pBuf[0x7D8], hexstring("0CEB936601"), 5);
+					memcpy(&pBuf[0x7E4], hexstring("C309F845C309F845CB2B9866"), 12);
+					memcpy(&pBuf[0x7F2], hexstring("0102F07E1401F07E1400B193D692"), 14);
+
+					const char *Override7C0 = config.GetValue("Override7C0");
+					if (Override7C0)
+					{
+						logc(FOREGROUND_YELLOW, "Overriding PVD +7C0 value with: %s\n", Override7C0);
+						memcpy(&pBuf[0x7C0], hexstring(Override7C0), 2);
+					}
+				}
+
+				spt->ScsiStatus = 0; // SCSISTAT_GOOD
+				spt->SenseInfoLength = 0;
+				IoStatusBlock->Status = STATUS_SUCCESS;
+				if (OutputBufferLength)
+					IoStatusBlock->Information = xferLen;
+				return STATUS_SUCCESS;
+			}
+		}
+
+		if (!CaptureCDIO && spt->CdbLength >= 10 && spt->Cdb[0] == 0xBE) // READ CD (mirror DIRECT branch)
+		{
+			logc(FOREGROUND_RED, "READ CD (non-direct)\n");
+			DWORD lba = (spt->Cdb[2] << 24) | (spt->Cdb[3] << 16) | (spt->Cdb[4] << 8) | spt->Cdb[5];
+			DWORD xferLen = (spt->Cdb[6] << 16) | (spt->Cdb[7] << 8) | spt->Cdb[8];
+			BYTE* dataBuf = (BYTE*)spt + spt->DataBufferOffset;
+			logc(FOREGROUND_BROWN, "  LBA: %u, TransferLength: %u sectors\n", lba, xferLen);
+			if (OutputBufferLength && dataBuf && (ULONG_PTR)dataBuf + spt->DataTransferLength <= (ULONG_PTR)spt + InputBufferLength)
+				memset(dataBuf, 0, spt->DataTransferLength);  // return zeros
+			IoStatusBlock->Status = STATUS_UNSUCCESSFUL;
+			IoStatusBlock->Information = xferLen;
+			return STATUS_UNSUCCESSFUL;		// Making it successful actually breaks it (mirrors DIRECT branch)
+		}
 	}
 
 	if (IoControlCode == IOCTL_SCSI_PASS_THROUGH_DIRECT)// || IoControlCode == IOCTL_SCSI_PASS_THROUGH)  // IOCTL_SCSI_PASS_THROUGH = 0x4D004
